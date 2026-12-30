@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hand Harp — MediaPipe</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #090b10;
+      color: #e8eef7;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video {
+      display: none;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .hud {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      width: 260px;
+      background: rgba(10, 14, 22, 0.82);
+      border: 1px solid rgba(120, 180, 255, 0.28);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 11px;
+      line-height: 1.45;
+      backdrop-filter: blur(8px);
+      pointer-events: none;
+      z-index: 10;
+    }
+    .hud-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      padding-bottom: 5px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+      color: #7dd3fc;
+      font-weight: 700;
+    }
+    .hud-row {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+      color: #cbd5e1;
+    }
+    .hud-logs {
+      margin-top: 6px;
+      max-height: 110px;
+      overflow: hidden;
+      font-size: 10px;
+      color: #93c5fd;
+    }
+    .hud-logs div {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .start-btn {
+      position: fixed;
+      top: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      background: #2563eb;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .start-btn:hover { background: #1d4ed8; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+</head>
+<body>
+  <button class="start-btn" id="startBtn">Start Camera & Sound</button>
+  <div class="stage">
+    <video id="video" playsinline></video>
+    <canvas id="canvas"></canvas>
+  </div>
+
+  <div class="hud">
+    <div class="hud-top">
+      <span>live tracking</span>
+      <span id="fpsLabel">0 fps</span>
+    </div>
+    <div class="hud-row">
+      <span>hands <strong id="handsCount">0</strong></span>
+      <span>points <strong id="pointsCount">0</strong></span>
+      <span>strings <strong>4</strong></span>
+    </div>
+    <div class="hud-logs" id="logs"></div>
+  </div>
+
+  <script>
+    const videoEl = document.getElementById('video');
+    const canvasEl = document.getElementById('canvas');
+    const ctx = canvasEl.getContext('2d');
+    const startBtn = document.getElementById('startBtn');
+    const handsCountEl = document.getElementById('handsCount');
+    const pointsCountEl = document.getElementById('pointsCount');
+    const fpsLabelEl = document.getElementById('fpsLabel');
+    const logsEl = document.getElementById('logs');
+
+    const HAND_CONNECTIONS = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [5,9],[9,10],[10,11],[11,12],
+      [9,13],[13,14],[14,15],[15,16],
+      [13,17],[17,18],[18,19],[19,20],[0,17]
+    ];
+
+    const strings = [
+      { note: 'G4', freq: 392.00, xRatio: 0.25, color: '#38bdf8', amp: 0, phase: 0, cooldown: 0 },
+      { note: 'C5', freq: 523.25, xRatio: 0.42, color: '#f472b6', amp: 0, phase: 0, cooldown: 0 },
+      { note: 'A5', freq: 880.00, xRatio: 0.58, color: '#facc15', amp: 0, phase: 0, cooldown: 0 },
+      { note: 'E5', freq: 659.25, xRatio: 0.75, color: '#a78bfa', amp: 0, phase: 0, cooldown: 0 },
+    ];
+
+    let audioCtx = null;
+    let sparks = [];
+    let logLines = [];
+    let prevIndexPos = null;
+    let lastTime = performance.now();
+
+    function addLog(text) {
+      logLines.unshift(text);
+      if (logLines.length > 9) logLines.pop();
+      logsEl.innerHTML = logLines.map(line => `<div>&gt; ${line}</div>`).join('');
+    }
+
+    function playNote(freq) {
+      if (!audioCtx) return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+      gain.gain.setValueAtTime(0.001, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.18, audioCtx.currentTime + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.55);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + 0.56);
+    }
+
+    function spawnSparks(x, y, color) {
+      for (let i = 0; i < 14; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 1.5 + Math.random() * 5;
+        sparks.push({
+          x, y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 1,
+          color
+        });
+      }
+    }
+
+    function resizeCanvas() {
+      canvasEl.width = window.innerWidth;
+      canvasEl.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.65,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults((results) => {
+      const now = performance.now();
+      const dt = Math.max((now - lastTime) / 1000, 0.001);
+      const fps = Math.round(1 / dt);
+      lastTime = now;
+      fpsLabelEl.textContent = `${fps} fps`;
+
+      const w = canvasEl.width;
+      const h = canvasEl.height;
+
+      ctx.clearRect(0, 0, w, h);
+      if (results.image) {
+        ctx.drawImage(results.image, 0, 0, w, h);
+      }
+
+      // Draw 4 vertical laser strings
+      strings.forEach((s) => {
+        const baseX = s.xRatio * w;
+        if (s.cooldown > 0) s.cooldown--;
+        if (s.amp > 0.2) {
+          s.amp *= 0.88;
+          s.phase += 0.85;
+        } else {
+          s.amp = 0;
+        }
+
+        ctx.save();
+        ctx.beginPath();
+        for (let y = 0; y <= h; y += 16) {
+          const wave = Math.sin(y * 0.025 + s.phase) * s.amp * Math.sin((y / h) * Math.PI);
+          const px = baseX + wave;
+          if (y === 0) ctx.moveTo(px, y);
+          else ctx.lineTo(px, y);
+        }
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 3;
+        ctx.shadowColor = s.color;
+        ctx.shadowBlur = 16;
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      const multiLandmarks = results.multiHandLandmarks || [];
+      handsCountEl.textContent = multiLandmarks.length;
+      pointsCountEl.textContent = multiLandmarks.length * 21;
+
+      multiLandmarks.forEach((landmarks) => {
+        // Connections in red
+        ctx.strokeStyle = '#ff3b30';
+        ctx.lineWidth = 2;
+        HAND_CONNECTIONS.forEach(([a, b]) => {
+          const p1 = landmarks[a];
+          const p2 = landmarks[b];
+          ctx.beginPath();
+          ctx.moveTo(p1.x * w, p1.y * h);
+          ctx.lineTo(p2.x * w, p2.y * h);
+          ctx.stroke();
+        });
+
+        // Landmarks in green
+        landmarks.forEach((lm) => {
+          ctx.beginPath();
+          ctx.arc(lm.x * w, lm.y * h, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = '#22c55e';
+          ctx.fill();
+        });
+
+        // Index fingertip (landmark 8)
+        const tip = landmarks[8];
+        const tx = tip.x * w;
+        const ty = tip.y * h;
+
+        let flickSpeed = 0;
+        if (prevIndexPos) {
+          const dx = tx - prevIndexPos.x;
+          const dy = ty - prevIndexPos.y;
+          flickSpeed = Math.round(Math.hypot(dx, dy) / dt);
+        }
+        prevIndexPos = { x: tx, y: ty };
+
+        strings.forEach((s) => {
+          const sx = s.xRatio * w;
+          if (Math.abs(tx - sx) < 22 && s.cooldown === 0) {
+            s.amp = 18;
+            s.cooldown = 10;
+            playNote(s.freq);
+            spawnSparks(sx, ty, s.color);
+            addLog(`flick ${flickSpeed} px/s`);
+            addLog(`play ${s.note}`);
+          }
+        });
+      });
+
+      // Sparks
+      sparks = sparks.filter(sp => sp.life > 0.05);
+      sparks.forEach((sp) => {
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.life *= 0.9;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = sp.color;
+        ctx.globalAlpha = sp.life;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      });
+    });
+
+    startBtn.addEventListener('click', async () => {
+      startBtn.style.display = 'none';
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const cam = new Camera(videoEl, {
+        onFrame: async () => {
+          await hands.send({ image: videoEl });
+        },
+        width: 1280,
+        height: 720
+      });
+      cam.start();
+      addLog('camera started');
+    });
+  </script>
+</body>
+</html>
